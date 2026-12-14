@@ -104,7 +104,7 @@ a{color:var(--info)}
  */
 
 /** Bump this number whenever the backend code changes, so the app can tell you to update it. */
-var BACKEND_VERSION = 2;
+var BACKEND_VERSION = 3;
 var DEFAULT_TIMEZONE = 'Asia/Manila';
 var SETTINGS_CACHE_KEY = 'settings_v1';
 var INVENTORY_FORMULA_ROWS = 60; // inventory rows that have formulas pre-filled
@@ -157,7 +157,7 @@ HEADERS[SHEETS.INVENTORY_LOG] = [
 HEADERS[SHEETS.ORDERS] = [
   'OrderID', 'SubmissionKey', 'Timestamp', 'CustomerName', 'OrderType',
   'PickupSlot', 'Total', 'PaymentMethod', 'PaymentStatus', 'OrderStatus',
-  'AllergyNote', 'LastUpdatedBy', 'LastUpdated'
+  'AllergyNote', 'LastUpdatedBy', 'LastUpdated', 'DeviceID'
 ];
 HEADERS[SHEETS.ORDER_ITEMS] = [
   'OrderID', 'LineNo', 'TierID', 'BaseID', 'ToppingIDs', 'ExtraIDs',
@@ -196,6 +196,8 @@ var SETTINGS_SCHEMA = [
     note: 'EXACT: customer must pick exactly the number of toppings in the tier. UP_TO: at least 1, at most the tier’s number.' },
   { key: 'BlockOrdersWhenOutOfStock', value: 'TRUE', type: 'bool',
     note: 'Low stock only shows a warning on the staff dashboard. When an ingredient reaches 0, TRUE blocks orders that need it (stock never goes negative); FALSE keeps accepting them.' },
+  { key: 'TestingTools', value: 'TRUE', type: 'bool',
+    note: 'TRUE shows the Erase buttons in the app Settings (for testing). Set to FALSE before the fair.' },
   { key: 'GCashNumber', value: '09762887577', type: 'string', note: 'GCash number customers send payment to.' },
   { key: 'GCashAccountName', value: 'WI****N T.', type: 'string', note: 'Account name as shown on the GCash QR (masked by GCash).' },
   { key: 'GCashQrUrl', value: '', type: 'string', note: 'Optional. Link to the GCash QR image once available.' },
@@ -614,7 +616,7 @@ function getAppData() {
   try {
     var cfg = getPublicConfig();
     if (!cfg.ok) return cfg;
-    return ok_({ config: cfg.data, menu: menuForClient_(), stock: stockForClient_(), version: BACKEND_VERSION });
+    return ok_({ config: cfg.data, menu: menuForClient_(), stock: stockForClient_(), version: BACKEND_VERSION, epoch: getEpoch_() });
   } catch (err) {
     return fail_(err);
   }
@@ -623,7 +625,10 @@ function getAppData() {
 /** PUBLIC: fresh stock numbers only (cheap). */
 function getStock() {
   try {
-    return ok_(stockForClient_());
+    var out = {}, s = stockForClient_();
+    Object.keys(s).forEach(function (k) { out[k] = s[k]; });
+    out._epoch = getEpoch_();
+    return ok_(out);
   } catch (err) {
     return fail_(err);
   }
@@ -715,7 +720,7 @@ function setup() {
   CacheService.getScriptCache().remove(SETTINGS_CACHE_KEY);
   SpreadsheetApp.flush();
   logAudit_('admin', 'Setup run', '', 'Sheets verified; seed data added where empty');
-  PropertiesService.getScriptProperties().setProperty('SETUP_V', '1');
+  PropertiesService.getScriptProperties().setProperty('SETUP_V', '3');
   Logger.log('SETUP COMPLETE. Your Google Sheet is here: ' + ss.getUrl());
 }
 
@@ -725,13 +730,13 @@ function ensureSheet_(ss, name) {
   var sh = ss.getSheetByName(name) || ss.insertSheet(name);
   var headers = HEADERS[name];
   var existing = sh.getRange(1, 1, 1, headers.length).getValues()[0];
-  var isEmpty = existing.every(function (v) { return v === ''; });
-  if (isEmpty) {
-    sh.getRange(1, 1, 1, headers.length).setValues([headers]);
-  } else if (existing.join('|') !== headers.join('|')) {
+  var clash = existing.some(function (v, i) { return v !== '' && v !== headers[i]; });
+  if (clash) {
     throw new Error('Sheet "' + name + '" already exists with different headers. ' +
-      'Rename or clear it, then run setup again. Expected: ' + headers.join(', '));
+      'Rename or clear it, then try again. Expected: ' + headers.join(', '));
   }
+  // new sheet, or a column added by an update: fill in the missing header cells
+  if (existing.some(function (v) { return v === ''; })) sh.getRange(1, 1, 1, headers.length).setValues([headers]);
   sh.getRange(1, 1, 1, headers.length)
     .setFontWeight('bold').setBackground('#F2B84B').setFontColor('#4A2C17');
   sh.setFrozenRows(1);
@@ -988,8 +993,8 @@ function withLock_(fn) {
 /** First request ever: build all the tabs. After that this does nothing. */
 function ensureSetup_() {
   var p = PropertiesService.getScriptProperties();
-  if (p.getProperty('SETUP_V') === '1') return;
-  withLock_(function () { if (p.getProperty('SETUP_V') !== '1') setup(); });
+  if (p.getProperty('SETUP_V') === '4') return;
+  withLock_(function () { if (p.getProperty('SETUP_V') !== '4') setup(); });
 }
 
 /* ---------- small sheet helpers ---------- */
@@ -1123,6 +1128,7 @@ function placeOrder_(p) {
   var proof = String(p.proof || '');
   if (method === PAYMENT_METHOD.GCASH && proof.length < 100) throw userError_('Please upload a photo of your GCash receipt.');
   var allergy = String(p.allergy || '').trim().slice(0, 120);
+  var device = cleanDevice_(p.device);
 
   return withLock_(function () {
     var dup = readTable_(SHEETS.ORDERS).filter(function (r) { return r.SubmissionKey === key; })[0];
@@ -1155,7 +1161,7 @@ function placeOrder_(p) {
 
     var written = [];
     try {
-      written.push(append_(SHEETS.ORDERS, [[id, key, now, name, mode.orderType, slot, total, method, ps, ORDER_STATUS.PENDING, allergy, 'customer', now]]));
+      written.push(append_(SHEETS.ORDERS, [[id, key, now, name, mode.orderType, slot, total, method, ps, ORDER_STATUS.PENDING, allergy, 'customer', now, device]]));
       written.push(append_(SHEETS.ORDER_ITEMS, lines.map(function (l, i) {
         return [id, i + 1, l.tierId, l.baseId, l.tops.join(','), l.extras.join(','), l.summary, l.qty, l.unit, l.total, true];
       })));
@@ -1185,7 +1191,7 @@ function getOrderStatus(id, key) {
 }
 
 /* ---------- staff ---------- */
-function staffLogin(password) {
+function staffLogin(password, device) {
   try {
     var c = CacheService.getScriptCache(), n = Number(c.get('fails') || 0);
     if (n >= 40) throw userError_('Too many wrong tries. Please wait 10 minutes.');
@@ -1195,15 +1201,16 @@ function staffLogin(password) {
       throw userError_('Wrong password.');
     }
     var t = Utilities.getUuid() + Utilities.getUuid();
-    c.put('staff_' + t, '1', 21600);
+    c.put('staff_' + t, cleanDevice_(device) || 'unknown', 21600);
     return ok_({ token: t });
   } catch (e) { return fail_(e); }
 }
 
 function requireStaff_(token) {
-  var c = CacheService.getScriptCache();
-  if (!token || !c.get('staff_' + token)) throw userError_('Your staff session expired. Please log in again.');
-  c.put('staff_' + token, '1', 21600); // keep the session alive while in use
+  var c = CacheService.getScriptCache(), dev = token ? c.get('staff_' + token) : null;
+  if (!dev) throw userError_('Your staff session expired. Please log in again.');
+  c.put('staff_' + token, dev, 21600); // keep the session alive while in use
+  return dev; // which iPad this session belongs to
 }
 
 function readOrders_() {
@@ -1249,9 +1256,10 @@ function staffSync(token, rev) {
   try {
     requireStaff_(token);
     var cur = getRev_();
-    if (rev !== null && rev !== undefined && String(rev) === cur) return ok_({ same: true, rev: cur });
+    if (rev !== null && rev !== undefined && String(rev) === cur) return ok_({ same: true, rev: cur, epoch: getEpoch_() });
     return ok_({ same: false, rev: cur, orders: readOrders_(), stock: stockDetail_(), log: history_(),
-      defaultPw: PropertiesService.getScriptProperties().getProperty('PW_DEFAULT') === '1', sheetUrl: db_().getUrl() });
+      defaultPw: PropertiesService.getScriptProperties().getProperty('PW_DEFAULT') === '1', sheetUrl: db_().getUrl(),
+      epoch: getEpoch_(), testing: getSettings_(false).TestingTools });
   } catch (e) { return fail_(e); }
 }
 
@@ -1297,7 +1305,7 @@ function staffConfirmPayment(token, orderId) {
 
 function staffAdjustStock(token, inventoryId, newCount) {
   try {
-    requireStaff_(token);
+    var dev = requireStaff_(token);
     var v = Math.floor(Number(newCount));
     if (!(v >= 0 && v <= 100000)) throw userError_('Please enter a number from 0 up.');
     return withLock_(function () {
@@ -1305,7 +1313,7 @@ function staffAdjustStock(token, inventoryId, newCount) {
       if (!st) throw userError_('Unknown item.');
       var diff = v - st.remaining;
       if (diff !== 0) {
-        append_(SHEETS.INVENTORY_LOG, [[new Date(), inventoryId, diff, LOG_KIND.ADJUSTMENT, '', 'staff', st.remaining + ' to ' + v]]);
+        append_(SHEETS.INVENTORY_LOG, [[new Date(), inventoryId, diff, LOG_KIND.ADJUSTMENT, '', 'staff:' + dev, st.remaining + ' to ' + v]]);
         logAudit_('staff', 'Stock edited', inventoryId, st.remaining + ' to ' + v);
         st.remaining = v;
         cacheStock_(stock);
@@ -1501,13 +1509,113 @@ function staffChangePassword(token, current, next) {
   } catch (e) { return fail_(e); }
 }
 
+/* ---------- testing tools: erase data ---------- */
+function getEpoch_() { return PropertiesService.getScriptProperties().getProperty('ERASE_EPOCH') || '0'; }
+
+function cleanDevice_(d) { d = String(d || ''); return /^[\w-]{4,40}$/.test(d) ? d : ''; }
+
+function assertTesting_() {
+  if (!getSettings_(false).TestingTools) throw userError_('Testing tools are turned off. Turn them on in Settings first.');
+}
+
+/** Keeps the rows where keep(rowAsObject) is true. Returns the removed rows (as objects). */
+function rewriteTable_(name, keep) {
+  var sh = sheet_(name), last = sh.getLastRow(), H = HEADERS[name];
+  if (last < 2) return [];
+  var rng = sh.getRange(2, 1, last - 1, H.length), vals = rng.getValues(), kept = [], removed = [];
+  var asObj = function (r) { var o = {}; H.forEach(function (h, i) { o[h] = r[i]; }); return o; };
+  vals.forEach(function (r) { (keep(asObj(r)) ? kept : removed).push(r); });
+  if (!removed.length) return [];
+  rng.clearContent();
+  if (kept.length) sh.getRange(2, 1, kept.length, H.length).setValues(kept);
+  return removed.map(asObj);
+}
+
+function trashProofs_(payments) {
+  payments.forEach(function (p) {
+    var m = /\/d\/([\w-]+)/.exec(String(p.ProofURL || ''));
+    if (m) { try { DriveApp.getFileById(m[1]).setTrashed(true); } catch (e) { /* already gone */ } }
+  });
+}
+
+/** After erasing: fresh stock numbers, sensible order numbers, and every iPad is told to refresh. */
+function finishErase_(all) {
+  var p = PropertiesService.getScriptProperties();
+  p.setProperty('ORDER_SEQ', String(all ? 0 : maxOrderNo_()));
+  if (all) p.setProperty('ERASE_EPOCH', String((Number(p.getProperty('ERASE_EPOCH')) || 0) + 1));
+  cacheStock_(getStockMap_());
+  bumpRev_();
+}
+
+function eraseAll_() {
+  var orders = rewriteTable_(SHEETS.ORDERS, function () { return false; });
+  trashProofs_(rewriteTable_(SHEETS.PAYMENTS, function () { return false; }));
+  [SHEETS.ORDER_ITEMS, SHEETS.INVENTORY_LOG, SHEETS.AUDIT_LOG].forEach(function (n) { rewriteTable_(n, function () { return false; }); });
+  finishErase_(true);
+  return { orders: orders.length };
+}
+
+/** Run this from the Apps Script editor to wipe EVERYTHING on ALL iPads (orders, payments, photos, stock changes). */
+function eraseAllData() {
+  var r = withLock_(eraseAll_);
+  Logger.log('Erased ' + r.orders + ' orders and all stock changes. Every iPad will clear itself within a few seconds.');
+}
+
+function staffEraseAll(token, word) {
+  try {
+    var dev = requireStaff_(token);
+    assertTesting_();
+    if (word !== 'ERASE') throw userError_('Please type ERASE to confirm.');
+    var r = withLock_(eraseAll_);
+    logAudit_('staff:' + dev, 'Erased ALL data', '', '');
+    return ok_(r);
+  } catch (e) { return fail_(e); }
+}
+
+/** Removes everything THIS iPad did: orders placed on it (with payments, photos, stock use) and stock edits made on it. */
+function staffEraseDevice(token) {
+  try {
+    var dev = requireStaff_(token);
+    assertTesting_();
+    if (!dev || dev === 'unknown') throw userError_('This iPad cannot be identified. Please log in again.');
+    return withLock_(function () {
+      var mine = rewriteTable_(SHEETS.ORDERS, function (o) { return String(o.DeviceID) !== dev; }), ids = {};
+      mine.forEach(function (o) { ids[o.OrderID] = 1; });
+      trashProofs_(rewriteTable_(SHEETS.PAYMENTS, function (o) { return !ids[o.OrderID]; }));
+      rewriteTable_(SHEETS.ORDER_ITEMS, function (o) { return !ids[o.OrderID]; });
+      var log = rewriteTable_(SHEETS.INVENTORY_LOG, function (o) {
+        return !ids[o.OrderID] && !(o.Kind === LOG_KIND.ADJUSTMENT && o.Actor === 'staff:' + dev);
+      });
+      rewriteTable_(SHEETS.AUDIT_LOG, function (o) { return !ids[o.Target] && String(o.Actor) !== 'staff:' + dev; });
+      finishErase_(false);
+      logAudit_('staff:' + dev, 'Erased this iPad\'s data', '', mine.length + ' orders');
+      return ok_({ orders: mine.length, stockEdits: log.filter(function (r) { return r.Kind === LOG_KIND.ADJUSTMENT; }).length });
+    });
+  } catch (e) { return fail_(e); }
+}
+
+function staffSetTestingTools(token, on) {
+  try {
+    requireStaff_(token);
+    return withLock_(function () {
+      var row = findRow_(SHEETS.SETTINGS, 'Key', 'TestingTools'), v = on ? 'TRUE' : 'FALSE';
+      if (row) setCell_(SHEETS.SETTINGS, row, 'Value', v);
+      else append_(SHEETS.SETTINGS, [['TestingTools', v, 'TRUE shows the Erase buttons in Settings.']]);
+      CacheService.getScriptCache().remove(SETTINGS_CACHE_KEY);
+      bumpRev_();
+      return ok_(true);
+    });
+  } catch (e) { return fail_(e); }
+}
+
 /* ---------- the API: this is what the website talks to ---------- */
 var API_ = {
   getAppData: getAppData, getStock: getStock, placeOrder: placeOrder, getOrderStatus: getOrderStatus,
   staffLogin: staffLogin, staffSync: staffSync, staffSetStatus: staffSetStatus,
   staffConfirmPayment: staffConfirmPayment, staffAdjustStock: staffAdjustStock, staffGetProof: staffGetProof,
   staffUpdateOrder: staffUpdateOrder, staffEditOrderItems: staffEditOrderItems, staffVoidOrder: staffVoidOrder,
-  staffChangePassword: staffChangePassword
+  staffChangePassword: staffChangePassword, staffEraseDevice: staffEraseDevice, staffEraseAll: staffEraseAll,
+  staffSetTestingTools: staffSetTestingTools
 };
 
 function route_(fn, args) {
@@ -1544,7 +1652,7 @@ const price=l=>(TR[l.tier]+(l.base=='choc'?CHOC:0)+(l.ice?ICE:0))*l.qty,tot=o=>o
 const sum=l=>`${l.tier}-topping${l.base=='choc'?', chocolate':''}${l.ice?', with ice cream':''}: ${l.tops.map(t=>NAME[t]).join(', ')}`;
 const L=(tier,base,tops,ice,qty)=>({tier,base,tops,ice,qty}),B0=()=>L(3,'plain',[],false,1);
 let CFG={},MENU=[],TIERID={},KEYOF={},CHOC=10,ICE=50;
-const S={v:'home',ready:false,fatal:'',err:'',token:'',rev:null,synced:false,sound:true,initial:{},proofs:{},busy:false,key:'',lastKey:'',proofData:'',od:'',vd:'',editId:'',hq:'',defaultPw:false,next:'',sheetUrl:'',backendOld:false,get mode(){return CFG.orderType=='Regular'?'reg':'pre'},staff:false,tab:'dash',name:'',al:'',ok:false,slot:'',cart:[],B:B0(),pay:'gcash',proof:'',cash:'',edit:'',hist:false,log:[],hasAl:false,f:'All',q:'',last:null,seq:5,
+const S={v:'home',ready:false,fatal:'',err:'',token:'',rev:null,synced:false,sound:true,initial:{},proofs:{},busy:false,key:'',lastKey:'',proofData:'',ed1:false,ed2:false,testing:true,od:'',vd:'',editId:'',hq:'',defaultPw:false,next:'',sheetUrl:'',backendOld:false,get mode(){return CFG.orderType=='Regular'?'reg':'pre'},staff:false,tab:'dash',name:'',al:'',ok:false,slot:'',cart:[],B:B0(),pay:'gcash',proof:'',cash:'',edit:'',hist:false,log:[],hasAl:false,f:'All',q:'',last:null,seq:5,
 stock:{plain:60,choc:40,ice:30,oreo:12,bisc:50,hchip:50,wchip:50,mallow:50,whip:9,maple:50,drz:50,spr:6,pow:0},
 orders:[{id:'FG-0004',name:'Paolo Cruz',type:'Regular',slot:'',pay:'Cash',ps:'Paid',st:'Pending',lines:[L(1,'plain',['spr'],0,1)]},
 {id:'FG-0003',name:'Ana Reyes',type:'Pre-Order',slot:SL[5],pay:'GCash',ps:'Paid',st:'Pending',lines:[L(3,'choc',['bisc','whip','maple'],0,2)]},
@@ -1603,7 +1711,7 @@ const pk=()=>{const b=$('#po');if(!b)return;const t=ctot();if(S.pay=='cash'){con
 const tog=k=>{const t=S.B.tops,i=t.indexOf(k);if(i>-1)t.splice(i,1);else if(t.length<S.B.tier){t.push(k);S.anim=k}render()};
 const qty=d=>{S.B.qty=Math.max(1,Math.min(10,S.B.qty+d));render()},cq=(i,d)=>{S.cart[i].qty=Math.max(1,S.cart[i].qty+d);render()};
 const add=()=>{S.cart.push({...S.B,tops:[...S.B.tops]});S.B=B0();go('cart')};
-const place=async()=>{if(S.busy)return;const g=S.pay=='gcash';if(g&&!S.proofData){S.err='Please choose a photo of your GCash receipt.';return render()}S.busy=true;S.err='';const b=$('#po');if(b){b.disabled=true;b.textContent='Placing your order…'}try{S.key=S.key||newKey();const r=await api('placeOrder',[{key:S.key,name:S.name.trim(),allergy:S.hasAl?cleanAl(S.al):'',slot:S.mode=='pre'?S.slot:'',payMethod:g?'GCash':'Cash',cashReceived:g?0:+S.cash,proof:g?S.proofData:'',lines:S.cart.map(toLine)}],true);S.last={...r,lines:S.cart};S.lastKey=S.key;S.cart=[];S.proof='';S.proofData='';S.cash='';S.key='';S.busy=false;refreshStock();go('done')}catch(e){S.busy=false;S.err=e.message;try{applyData(await api('getAppData'))}catch(_){}render()}};
+const place=async()=>{if(S.busy)return;const g=S.pay=='gcash';if(g&&!S.proofData){S.err='Please choose a photo of your GCash receipt.';return render()}S.busy=true;S.err='';const b=$('#po');if(b){b.disabled=true;b.textContent='Placing your order…'}try{S.key=S.key||newKey();const r=await api('placeOrder',[{key:S.key,device:DEVICE,name:S.name.trim(),allergy:S.hasAl?cleanAl(S.al):'',slot:S.mode=='pre'?S.slot:'',payMethod:g?'GCash':'Cash',cashReceived:g?0:+S.cash,proof:g?S.proofData:'',lines:S.cart.map(toLine)}],true);S.last={...r,lines:S.cart};S.lastKey=S.key;S.cart=[];S.proof='';S.proofData='';S.cash='';S.key='';S.busy=false;refreshStock();go('done')}catch(e){S.busy=false;S.err=e.message;try{applyData(await api('getAppData'))}catch(_){}render()}};
 const staffAct=async(fn,args,opt)=>{S.err='';if(opt)opt();render();try{await api(fn,[S.token,...args],true);applyStaff(await api('staffSync',[S.token,null],true))}catch(e){S.err=e.message;if(/session/i.test(e.message)){S.staff=false;S.token='';S.v='login'}else{try{applyStaff(await api('staffSync',[S.token,null],true))}catch(_){}}}render()};
 const setSt=(id,st)=>staffAct('staffSetStatus',[id,st],()=>{const o=S.orders.find(x=>x.id==id);if(o)o.st=st}),payOK=id=>staffAct('staffConfirmPayment',[id],()=>{const o=S.orders.find(x=>x.id==id);if(o)o.ps='Paid'});
 const openEd=k=>{S.edit=k;render()},closeEd=()=>{S.edit='';render()};
@@ -1640,7 +1748,7 @@ const LS={get:k=>{try{return localStorage.getItem(k)}catch(e){return null}},set:
 const fromLink=()=>{try{const q=new URLSearchParams(location.search).get('s');return q&&URLOK.test(q)?q:''}catch(e){return ''}};
 let SERVER_URL=fromLink()||LS.get('ff_api')||'';
 if(SERVER_URL)LS.set('ff_api',SERVER_URL);
-const EXPECT_BACKEND=2;
+const EXPECT_BACKEND=3;
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 const api=async(fn,args=[],post=false)=>{
   const U=SERVER_URL;
@@ -1661,17 +1769,19 @@ const api=async(fn,args=[],post=false)=>{
 const ID={plain:'BASE_PLAIN',choc:'BASE_CHOC',ice:'X_ICECREAM',oreo:'T_OREO',bisc:'T_BISCOFF',hchip:'T_HERSHEY_CHIPS',wchip:'T_WHITE_CHIPS',mallow:'T_MARSHMALLOW',whip:'T_WHIPPED',maple:'T_MAPLE',drz:'T_HERSHEY_DRIZZLE',spr:'T_SPRINKLES',pow:'T_POWDERED'};
 const fmtNum=n=>String(n).replace(/^(\d{4})(\d{3})(\d{4})$/,'$1 $2 $3');
 const newKey=()=>(window.crypto&&crypto.randomUUID?crypto.randomUUID():'k'+Date.now()+Math.random().toString(36).slice(2));
+/* each iPad gets a private ID, so "erase everything this iPad did" knows which orders are its own */
+const DEVICE=(()=>{let d=LS.get('ff_dev');if(!d||!/^[\w-]{4,40}$/.test(d)){d=newKey().replace(/-/g,'').slice(0,12);LS.set('ff_dev',d)}return d})();
 const applyStock=m=>Object.keys(ID).forEach(k=>{const v=m[ID[k]];if(v===undefined)return;if(typeof v=='object'){S.stock[k]=v.remaining;S.initial[k]=v.initial}else S.stock[k]=v});
-const applyData=d=>{S.backendOld=(d.version||0)<EXPECT_BACKEND;CFG=d.config;MENU=d.menu;TIERID={};KEYOF={};Object.keys(ID).forEach(k=>KEYOF[ID[k]]=k);const by={};MENU.forEach(m=>{by[m.id]=m;const k=KEYOF[m.id];if(k)NAME[k]=m.name;if(m.type=='Tier'){TR[m.toppingCount]=m.price;TIERID[m.toppingCount]=m.id}});CHOC=by.BASE_CHOC?by.BASE_CHOC.price:10;ICE=by.X_ICECREAM?by.X_ICECREAM.price:50;applyStock(d.stock)};
+const applyData=d=>{S.backendOld=(d.version||0)<EXPECT_BACKEND;CFG=d.config;MENU=d.menu;TIERID={};KEYOF={};Object.keys(ID).forEach(k=>KEYOF[ID[k]]=k);const by={};MENU.forEach(m=>{by[m.id]=m;const k=KEYOF[m.id];if(k)NAME[k]=m.name;if(m.type=='Tier'){TR[m.toppingCount]=m.price;TIERID[m.toppingCount]=m.id}});CHOC=by.BASE_CHOC?by.BASE_CHOC.price:10;ICE=by.X_ICECREAM?by.X_ICECREAM.price:50;applyStock(d.stock);checkEpoch(d.epoch)};
 const toLine=l=>({tierId:TIERID[l.tier],baseId:ID[l.base],toppingIds:l.tops.map(k=>ID[k]),extraIds:l.ice?[ID.ice]:[],qty:l.qty});
 const fromLine=l=>({tier:(MENU.find(m=>m.id==l.tierId)||{}).toppingCount||1,base:l.baseId=='BASE_CHOC'?'choc':'plain',tops:l.toppingIds.map(i=>KEYOF[i]).filter(Boolean),ice:l.extraIds.includes('X_ICECREAM'),qty:l.qty});
 const fromOrder=o=>({...o,lines:o.lines.map(fromLine)});
-const applyStaff=d=>{S.orders=d.orders.map(fromOrder);applyStock(d.stock);S.log=d.log.map(x=>({t:x.time,k:KEYOF[x.inventoryId],a:x.from,b:x.to})).filter(x=>x.k);S.rev=d.rev;S.defaultPw=!!d.defaultPw;S.sheetUrl=d.sheetUrl||S.sheetUrl};
-const refreshStock=async()=>{try{const before=JSON.stringify(S.stock);applyStock(await api('getStock'));if(JSON.stringify(S.stock)!=before&&(S.v=='build'||S.v=='cart'))render()}catch(e){}};
+const applyStaff=d=>{checkEpoch(d.epoch);S.testing=d.testing!==false;S.orders=d.orders.map(fromOrder);applyStock(d.stock);S.log=d.log.map(x=>({t:x.time,k:KEYOF[x.inventoryId],a:x.from,b:x.to})).filter(x=>x.k);S.rev=d.rev;S.defaultPw=!!d.defaultPw;S.sheetUrl=d.sheetUrl||S.sheetUrl};
+const refreshStock=async()=>{try{const before=JSON.stringify(S.stock);const st=await api('getStock');checkEpoch(st._epoch);applyStock(st);if(JSON.stringify(S.stock)!=before&&(S.v=='build'||S.v=='cart'))render()}catch(e){}};
 /* receipt photo: shrink it on the device first so it uploads fast */
 const pickProof=f=>{if(!f)return;const u=URL.createObjectURL(f),img=new Image();img.onload=()=>{const s=Math.min(1,1000/Math.max(img.width,img.height)),c=document.createElement('canvas');c.width=Math.round(img.width*s);c.height=Math.round(img.height*s);c.getContext('2d').drawImage(img,0,0,c.width,c.height);S.proofData=c.toDataURL('image/jpeg',.8);S.proof=u;render()};img.onerror=()=>{S.err='That file could not be read. Please choose a photo.';render()};img.src=u};
 /* staff login + live sync */
-const doLogin=async()=>{const pw=$('#pw').value;if(!pw)return;S.err='';const b=$('#lg');if(b){b.disabled=true;b.textContent='Checking…'}try{S.token=(await api('staffLogin',[pw],true)).token;applyStaff(await api('staffSync',[S.token,null],true));S.staff=true;S.synced=true;S.v='staff';if(S.next){S.tab=S.next;S.next=''}if(S.defaultPw)S.tab='set'}catch(e){S.err=e.message}render()};
+const doLogin=async()=>{const pw=$('#pw').value;if(!pw)return;S.err='';const b=$('#lg');if(b){b.disabled=true;b.textContent='Checking…'}try{S.token=(await api('staffLogin',[pw,DEVICE],true)).token;applyStaff(await api('staffSync',[S.token,null],true));S.staff=true;S.synced=true;S.v='staff';if(S.next){S.tab=S.next;S.next=''}if(S.defaultPw)S.tab='set'}catch(e){S.err=e.message}render()};
 const logout=()=>{S.staff=false;S.token='';S.rev=null;S.synced=false;S.orders=[];go('home')};
 const viewProof=async id=>{try{S.proofs[id]=await api('staffGetProof',[S.token,id],true)}catch(e){S.err=e.message}render()};
 const toast=m=>{const t=document.createElement('div');t.className='toast';t.setAttribute('role','status');t.textContent=m;document.body.appendChild(t);setTimeout(()=>t.remove(),5000)};
@@ -1680,7 +1790,7 @@ document.addEventListener('pointerdown',()=>{try{AC=AC||new(window.AudioContext|
 const beep=()=>{if(!S.sound||!AC)return;try{[[880,0],[1175,.2]].forEach(([f,d])=>{const o=AC.createOscillator(),g=AC.createGain();o.connect(g);g.connect(AC.destination);o.frequency.value=f;g.gain.setValueAtTime(.2,AC.currentTime+d);o.start(AC.currentTime+d);o.stop(AC.currentTime+d+.18)});if(navigator.vibrate)navigator.vibrate(200)}catch(e){}};
 const softRender=()=>{if(S.v!='staff'||S.edit||S.hist)return;const a=document.activeElement;if(a&&a.tagName=='INPUT'){const ol=$('#ol');if(ol)ol.innerHTML=olist();return}render()};
 let polling=false;
-const staffPoll=async()=>{if(polling||!S.staff||!S.token||document.hidden||S.busy)return;polling=true;try{const d=await api('staffSync',[S.token,S.rev===undefined?null:S.rev],true);if(!d.same){const seen=new Set(S.orders.map(o=>o.id));applyStaff(d);const fresh=S.synced?S.orders.filter(o=>!seen.has(o.id)):[];S.synced=true;if(fresh.length){fresh.forEach(o=>{o.fresh=true;setTimeout(()=>{o.fresh=false;softRender()},9000)});toast(`New order ${fresh[0].id} from ${fresh[0].name}${fresh.length>1?` and ${fresh.length-1} more`:''}`);beep()}softRender()}}catch(e){if(/session/i.test(e.message)){S.staff=false;S.token='';S.v='login';S.err=e.message;render()}}polling=false};
+const staffPoll=async()=>{if(polling||!S.staff||!S.token||document.hidden||S.busy)return;polling=true;try{const d=await api('staffSync',[S.token,S.rev===undefined?null:S.rev],true);if(!d.same){const seen=new Set(S.orders.map(o=>o.id));applyStaff(d);const fresh=S.synced?S.orders.filter(o=>!seen.has(o.id)):[];S.synced=true;if(fresh.length){fresh.forEach(o=>{o.fresh=true;setTimeout(()=>{o.fresh=false;softRender()},9000)});toast(`New order ${fresh[0].id} from ${fresh[0].name}${fresh.length>1?` and ${fresh.length-1} more`:''}`);beep()}softRender()}else checkEpoch(d.epoch)}catch(e){if(/session/i.test(e.message)){S.staff=false;S.token='';S.v='login';S.err=e.message;render()}}polling=false};
 setInterval(staffPoll,3000);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)staffPoll()});
 /* customer: the confirmation page tells you when your order is ready */
@@ -1707,7 +1817,7 @@ const setView=()=>`${odm()}${vdm()}${S.defaultPw?`<div class="ban w" style="marg
 <div class="card" style="margin-bottom:16px"><h3>Share the app</h3><p class="note">Send this link to the other iPads and to customers. It connects to your Google Sheet by itself, so nobody has to type anything. On an iPad, open the link in Safari, then Share, then Add to Home Screen.</p><p><input readonly value="${E(shareLink())}" onclick="this.select()"></p><p class="row"><button class="btn" onclick="sendLink()">Share link</button><button class="tg" onclick="copyLink()">Copy link</button></p></div>
 <div class="card" style="margin-bottom:16px"><h3>Staff password</h3><p class="note">The password staff use to log in. It also unlocks this Settings page.</p><p><label>Current password<input id="pw0" type="password" autocomplete="current-password"></label></p><p><label>New password (at least 6 characters)<input id="pw1" type="password" autocomplete="new-password"></label></p><p><label>New password again<input id="pw2" type="password" autocomplete="new-password"></label></p><p><button class="btn" onclick="changePw()">Save new password</button></p></div>
 <div class="card" style="margin-bottom:16px"><h3>Order history</h3><p class="note">Every order, newest first. Use this to fix mistakes.</p><p><input placeholder="Search by order number or name" value="${E(S.hq)}" oninput="S.hq=this.value;$('#hl').innerHTML=hlist()"></p><div id="hl">${hlist()}</div></div>
-<div class="card"><h3>Google Sheet and backend</h3><p>${S.backendOld?'<span class="chip wn">The backend code is out of date. Copy the new code below.</span>':'<span class="chip ok">The backend code is up to date</span>'}</p>${S.sheetUrl?`<p><a class="tg" style="display:inline-block;text-decoration:none;line-height:28px" href="${E(S.sheetUrl)}" target="_blank" rel="noopener">Open the Google Sheet</a></p>`:''}<p class="note">To update the backend after getting a new app file: copy the code, open the Sheet, Extensions, Apps Script, paste it over the old code, then Deploy, Manage deployments, the pencil, Version: New version, Deploy. The link stays the same.</p><p class="row"><button class="tg" onclick="copyCode()">Copy the backend code</button><button class="tg" onclick="disconnect()">Disconnect this device</button></p></div>`;
+<div class="card"><h3>Google Sheet and backend</h3><p>${S.backendOld?'<span class="chip wn">The backend code is out of date. Copy the new code below.</span>':'<span class="chip ok">The backend code is up to date</span>'}</p>${S.sheetUrl?`<p><a class="tg" style="display:inline-block;text-decoration:none;line-height:28px" href="${E(S.sheetUrl)}" target="_blank" rel="noopener">Open the Google Sheet</a></p>`:''}<p class="note">To update the backend after getting a new app file: copy the code, open the Sheet, Extensions, Apps Script, paste it over the old code, then Deploy, Manage deployments, the pencil, Version: New version, Deploy. The link stays the same.</p><p class="row"><button class="tg" onclick="copyCode()">Copy the backend code</button><button class="tg" onclick="disconnect()">Disconnect this device</button></p></div>${testingCard()}${eraseModals()}`;
 const openOd=id=>{S.od=id;render()},closeOd=()=>{S.od='';render()};
 const saveOd=()=>{const id=S.od,v=n=>($(n)||{}).value;const f={name:v('#od1'),allergy:cleanAl(v('#od2')||''),slot:v('#od3')||'',paymentStatus:v('#od4'),orderStatus:v('#od5')};S.od='';staffAct('staffUpdateOrder',[id,f])};
 const doVoid=()=>{const id=S.vd;S.vd='';staffAct('staffVoidOrder',[id])};
@@ -1715,6 +1825,14 @@ const editItems=id=>{const o=S.orders.find(x=>x.id==id);if(!o)return;S.editId=id
 const cancelEdit=()=>{S.editId='';S.cart=[];S.tab='set';go('staff')};
 const saveItems=async()=>{if(S.busy||!S.cart.length)return;S.busy=true;S.err='';try{const r=await api('staffEditOrderItems',[S.token,S.editId,S.cart.map(toLine)],true);applyStaff(await api('staffSync',[S.token,null],true));const id=S.editId;S.editId='';S.cart=[];S.busy=false;S.tab='set';go('staff');toast(r.owes>0?`${id} updated. The customer still owes ${P(r.owes)}.`:`${id} updated.`)}catch(e){S.busy=false;S.err=e.message;if(/session/i.test(e.message)){S.staff=false;S.token='';S.v='login'}render()}};
 const changePw=async()=>{const a=$('#pw0').value,b=$('#pw1').value,c=$('#pw2').value;if(b!==c){S.err='The two new passwords do not match.';return render()}S.err='';try{await api('staffChangePassword',[S.token,a,b],true);S.defaultPw=false;toast('Password changed.')}catch(e){S.err=e.message}render()};
+
+/* ===== testing tools: erase this iPad's data / everything ===== */
+const checkEpoch=e=>{if(e===undefined||e===null)return;const k=String(e),last=LS.get('ff_epoch');LS.set('ff_epoch',k);if(last!==null&&last!==k)wipeLocal(true)};
+const wipeLocal=notify=>{S.cart=[];S.last=null;S.lastKey='';S.key='';S.B=B0();S.proof='';S.proofData='';S.cash='';S.name='';S.al='';S.hasAl=false;S.ok=false;S.slot='';S.proofs={};S.orders=[];S.rev=null;S.synced=false;S.od='';S.vd='';S.editId='';if(S.ready){if(['info','build','cart','method','pay','done'].includes(S.v))S.v='home';if(notify)toast('All test data was erased. This iPad has been cleared.');render()}};
+const testingCard=()=>`<div class="card" style="margin-top:16px;border-color:var(--bd)"><h3>Testing tools</h3>${S.testing?`<p class="note">For trying the app out before the fair. Turn these off before real customers arrive so nothing gets erased by accident.</p><p><button class="tg" onclick="S.ed1=true;render()">Erase everything this iPad did</button></p><p><button class="tg" style="border-color:var(--bd);color:var(--bd)" onclick="S.ed2=true;render()">Erase ALL data on ALL iPads</button></p><p><button class="tg" onclick="staffAct('staffSetTestingTools',[false])">Turn testing tools off</button></p>`:`<p class="note">Testing tools are off, so nothing can be erased by accident.</p><p><button class="tg" onclick="staffAct('staffSetTestingTools',[true])">Turn testing tools on</button></p>`}</div>`;
+const eraseModals=()=>`${S.ed1?`<div class="mask" onclick="if(event.target==this){S.ed1=false;render()}"><div class="card" role="dialog" aria-modal="true" aria-label="Erase this iPad" style="width:100%;max-width:400px"><h3>Erase everything this iPad did?</h3><p>This removes every order placed on this iPad and every stock change made on it, including receipt photos. The ingredients go back into stock. Other iPads keep their data.</p><p class="note">Changes this iPad made to orders placed on other iPads are not undone.</p><p class="row sp"><button class="btn ghost" onclick="S.ed1=false;render()">Cancel</button><button class="btn" onclick="eraseDevice()">Erase this iPad’s data</button></p></div></div>`:''}${S.ed2?`<div class="mask" onclick="if(event.target==this){S.ed2=false;render()}"><div class="card" role="dialog" aria-modal="true" aria-label="Erase everything" style="width:100%;max-width:400px"><h3>Erase ALL data on ALL iPads?</h3><p>Every order, payment, receipt photo and stock change from every iPad will be deleted, and stock goes back to the starting numbers. Every iPad clears itself. This can’t be undone.</p><p><label>Type ERASE to confirm<input id="er" autocapitalize="characters" autocomplete="off" autocorrect="off"></label></p><p class="row sp"><button class="btn ghost" onclick="S.ed2=false;render()">Cancel</button><button class="btn" onclick="eraseAll()">Erase everything</button></p></div></div>`:''}`;
+const eraseDevice=async()=>{S.ed1=false;S.err='';let msg='';try{const r=await api('staffEraseDevice',[S.token],true);wipeLocal(false);applyStaff(await api('staffSync',[S.token,null],true));msg=`Erased ${r.orders} order${r.orders==1?'':'s'} and ${r.stockEdits} stock change${r.stockEdits==1?'':'s'} from this iPad.`}catch(e){S.err=e.message}render();if(msg)toast(msg)};
+const eraseAll=async()=>{const w=($('#er')||{}).value||'';S.ed2=false;S.err='';let msg='';try{const r=await api('staffEraseAll',[S.token,w],true);const d=await api('staffSync',[S.token,null],true);LS.set('ff_epoch',String(d.epoch));wipeLocal(false);applyStaff(d);msg=`Erased everything (${r.orders} order${r.orders==1?'':'s'}). Every iPad will clear itself.`}catch(e){S.err=e.message}render();if(msg)toast(msg)};
 
 const PC=['#8ec5e6','#7fcfc0','#a8d28d','#f2cf6b','#e9a35a'];
 function render(){if(!S.ready){$('#app').innerHTML=S.fatal?`<div class="card" style="text-align:center"><h2>We can’t reach the menu</h2><p>${E(S.fatal)}</p><p class="row" style="justify-content:center"><button class="btn" onclick="location.reload()">Try again</button><button class="tg" onclick="resetConn()">Use a different link</button></p></div>`:'<p class="note" style="text-align:center;margin-top:60px">Loading the menu…<br>The very first time can take up to a minute while your Google Sheet is set up.</p>';return}const h=V[S.v]();S.anim='';$('#app').innerHTML=(S.err?`<div class="ban w" role="alert" style="margin-bottom:12px">${E(S.err)}</div>`:'')+h;const n=S.editId?0:({info:1,build:2,cart:3,method:4,pay:4,done:5}[S.v]||0),p=$('#prog');p.hidden=!n;p.setAttribute('aria-valuenow',n);p.innerHTML=PC.map((c,i)=>`<i class="${i+1==n?'n':''}" style="${i<n?'background:'+c:''}"></i>`).join('');$('#out').hidden=!S.staff;chk();pk();if(S.edit)$('#ev').select()}
