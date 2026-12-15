@@ -138,9 +138,9 @@ main:has(.done1){padding-bottom:6px}
 @media(max-width:620px){.done1 .cakes svg{width:min(14vh,110px)!important}.done1 .num{font-size:40px}.done1 .pickup{font-size:15px}}
 .pay1 p{margin:8px 0}.pay1 .ban{margin:8px 0}.pay1 .qr{flex:none;width:min(40vw,34vh,220px);height:auto;border-radius:12px;border:2px solid var(--sky);background:#fff}
 @media(max-width:480px){.pay1 .qr{width:34vw}.pay1 .note{display:none}.pay1 p{margin:6px 0}}
-.pv{width:100%;max-width:520px;max-height:94vh;display:flex;flex-direction:column;gap:8px;padding:14px 16px}.pv .row{flex-wrap:nowrap}
-.pvimg{flex:1;min-height:200px;overflow:auto;border-radius:12px;background:var(--infob);display:grid;place-items:center;text-align:center;-webkit-overflow-scrolling:touch}
-.pvimg img{max-width:100%;max-height:68vh;object-fit:contain;cursor:zoom-in}.pvimg.z img{max-width:none;max-height:none;width:170%;cursor:zoom-out}
+.pv{width:min(96vw,980px);max-width:none;max-height:97vh;display:flex;flex-direction:column;gap:8px;padding:14px 16px}.pv .row{flex-wrap:nowrap}
+.pvimg{flex:1;min-height:200px;max-height:calc(97vh - 190px);overflow:auto;border-radius:12px;background:var(--infob);display:grid;place-items:center;text-align:center;-webkit-overflow-scrolling:touch}
+.pvimg img{max-width:100%;max-height:calc(97vh - 190px);object-fit:contain;cursor:zoom-in}.pvimg.z img{max-width:none;max-height:none;width:200%;cursor:zoom-out}
 .upst{margin:4px 0;font-weight:700;font-size:14px;color:var(--info)}.upst.ok{color:var(--ok)}
 </style></head>
 <body>
@@ -313,7 +313,7 @@ const pickProof=f=>{if(!f)return;const u=URL.createObjectURL(f),img=new Image();
 const doLogin=async()=>{const pw=$('#pw').value;if(!pw||S.busy)return;S.err='';S.busy=true;const b=$('#lg');if(b){b.disabled=true;b.textContent='Logging in…'}try{const need=S.loaded?null:load();const r=await api('staffLogin',[pw,DEVICE],true);S.token=r.token;await need;applyStaff(r.sync||await api('staffSync',[S.token,null],true));S.staff=true;S.synced=true;S.v='staff';S.tab=S.defaultPw?'set':'dash'}catch(e){S.err=e.message}S.busy=false;render()};
 const logout=()=>{S.pv='';S.staff=false;S.token='';S.rev=null;S.synced=false;S.orders=[];S.editId='';go('home')};
 S.sound=LS.get('ff_sound')!=='0';
-const menuHtml=()=>`<button class="tg" onclick="openSettings()">⚙ Settings</button><button class="tg" onclick="toggleSound(event)">${S.sound?'🔔 Sound on':'🔕 Sound off'}</button><button class="tg" onclick="refreshNow()">↻ Refresh</button><p class="note" style="margin:2px 6px;text-align:center">App version 7.2 · photo pop-up</p>`;
+const menuHtml=()=>`<button class="tg" onclick="openSettings()">⚙ Settings</button><button class="tg" onclick="toggleSound(event)">${S.sound?'🔔 Sound on':'🔕 Sound off'}</button><button class="tg" onclick="refreshNow()">↻ Refresh</button><p class="note" style="margin:2px 6px;text-align:center">App version 7.3 · big photo pop-up</p>`;
 const closeMenu=()=>{const m=$('#menu');if(m){m.hidden=true;$('#mb').setAttribute('aria-expanded','false')}};
 const toggleMenu=e=>{e.stopPropagation();const m=$('#menu');if(!m.hidden)return closeMenu();m.innerHTML=menuHtml();m.hidden=false;$('#mb').setAttribute('aria-expanded','true')};
 const toggleSound=e=>{e.stopPropagation();S.sound=!S.sound;LS.set('ff_sound',S.sound?'1':'0');$('#menu').innerHTML=menuHtml()};
